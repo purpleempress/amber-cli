@@ -1,0 +1,18 @@
+#!/bin/sh
+# Encode terminal controls without damaging UTF-8 continuation bytes. Work in
+# the C locale and consume complete UTF-8 sequences before considering a byte
+# as a standalone control. Layout may preserve LF in multiline output.
+export LC_ALL=C
+utf8='(\xc2[\xa0-\xbf]|[\xc3-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xec\xee-\xef][\x80-\xbf]{2}|\xed[\x80-\x9f][\x80-\xbf]|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf3][\x80-\xbf]{3}|\xf4[\x80-\x8f][\x80-\xbf]{2})'
+# Mark every token that matches, retaining its bytes only for valid UTF-8.
+# ESC is itself matched, so the only ESCs left are the markers we inserted.
+unmark="s/${utf8}\\x1b/\\1/g; s/\\x1b/[control]/g"
+case "${1:-}" in
+    --multiline)
+        exec sed -u -E "s/${utf8}|\\xc2[\\x80-\\x9f]|[\\x00-\\x09\\x0b-\\x1f\\x7f-\\x9f]/\\1\\x1b/g; $unmark"
+        ;;
+    *)
+        # A scalar has no record separators. Map NUL before using sed -z.
+        tr '\000' '\001' | sed -zu -E "s/${utf8}|\\xc2[\\x80-\\x9f]|[\\x01-\\x1f\\x7f-\\x9f]/\\1\\x1b/g; $unmark"
+        ;;
+esac

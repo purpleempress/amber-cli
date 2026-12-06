@@ -42,22 +42,22 @@ fi
 headword="$(jq -r '.[0].word // empty' <<<"$body")"
 phonetic="$(jq -r '[.[].phonetic, .[].phonetics[]?.text] | map(select(. != null and . != "")) | .[0] // ""' <<<"$body")"
 
-printf '%s%s%s%s' "$AMBERCLI_BOLD" "$AMBERCLI_ACCENT" "$headword" "$AMBERCLI_RESET"
-[ -n "$phonetic" ] && printf '  %s%s%s' "$AMBERCLI_DIM" "$phonetic" "$AMBERCLI_RESET"
+printf '%s%s%s%s' "$AMBERCLI_BOLD" "$AMBERCLI_ACCENT" "$(ambercli_terminal_field "$headword")" "$AMBERCLI_RESET"
+[ -n "$phonetic" ] && printf '  %s%s%s' "$AMBERCLI_DIM" "$(ambercli_terminal_field "$phonetic")" "$AMBERCLI_RESET"
 printf '\n'
 
 count="$(jq '[.[].meanings[]] | length' <<<"$body")"
 i=0
 while [ "$i" -lt "$count" ]; do
     pos="$(jq -r "[.[].meanings[]][$i].partOfSpeech // \"\"" <<<"$body")"
-    printf '\n%s%s%s\n' "$AMBERCLI_DIM" "$pos" "$AMBERCLI_RESET"
+    printf '\n%s%s%s\n' "$AMBERCLI_DIM" "$(ambercli_terminal_field "$pos")" "$AMBERCLI_RESET"
     n=1
     while IFS= read -r def; do
         [ -n "$def" ] || continue
-        printf '  %s.%s %s\n' "$n" "" "$def"
+        printf '  %s.%s %s\n' "$n" "" "$(ambercli_terminal_field "$def")"
         n=$((n + 1))
     done < <(jq -r "[.[].meanings[]][$i].definitions[0:3][].definition" <<<"$body")
     syns="$(jq -r "([.[].meanings[]][$i].synonyms // []) | join(\", \")" <<<"$body")"
-    [ -n "$syns" ] && printf '  %ssyn:%s %s\n' "$AMBERCLI_DIM" "$AMBERCLI_RESET" "$syns"
+    [ -n "$syns" ] && printf '  %ssyn:%s %s\n' "$AMBERCLI_DIM" "$AMBERCLI_RESET" "$(ambercli_terminal_field "$syns")"
     i=$((i + 1))
 done

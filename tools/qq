@@ -7,26 +7,27 @@ export AMBERCLI_PROG=qq
 _self="$(readlink -f "$0")"
 AMBERCLI_LIB_DIR="$(dirname "$(dirname "$_self")")"
 [ -r "$AMBERCLI_LIB_DIR/lib" ] || { printf 'qq: cannot find lib at %s\n' "$AMBERCLI_LIB_DIR/lib" >&2; exit 1; }
-# lib's final line is a `[ -f env ] && . env` guard that returns nonzero when
-# no env file exists; relax `set -e` across the source so that benign return
-# can't abort the tool. lib aborts on real errors via ambercli_die/exit itself.
 # shellcheck source=../lib
-set +e; . "$AMBERCLI_LIB_DIR/lib"; set -e
+. "$AMBERCLI_LIB_DIR/lib"
 
 usage() {
     cat <<'EOF'
-qq -- diagnose what's on your terminal screen (Gemini, optionally grounded)
+qq -- diagnose what's on your terminal screen (OpenAI-compatible; OpenRouter by default)
 
 Usage:
   qq [options] [question]
 
 Captures the current terminal screen, strips qq's own invocation, scrubs
-secrets, and asks Gemini to diagnose it. With no question, defaults to
+secrets, and asks the model to diagnose it. With no question, defaults to
 "explain what's happening here, especially any errors."
 
+Options go right after the command. From the first word of the question on,
+everything is part of the question, including words that look like options.
+Use -- before a question that itself starts with "-".
+
 Options:
-  -m, --model <id>   Gemini model id (default: $AMBERCLI_MODEL or built-in)
-      --no-search    Disable Google Search grounding
+  -m, --model <id>   Chat model id (default: $AMBERCLI_MODEL or OpenRouter default)
+      --no-search    Disable OpenRouter web search (enabled by default)
       --raw          Raw output: no ANSI rendering, no citations
       --yes          Assume yes to prompts (e.g. jq install)
       --version      Print amber version and exit
@@ -37,9 +38,12 @@ Environment:
   AMBERCLI_QQ_PROMPT_MARKER   Prompt marker used to strip qq's own invocation
                      (default: $(whoami)@$(hostname -s))
   AMBERCLI_QQ_SYSTEM          Override qq's system prompt
-  AMBERCLI_MODEL        Default Gemini model id
+  AMBERCLI_MODEL        Default chat model id
   AMBERCLI_CONFIG_DIR   Config dir (system-prompt file: <dir>/qq-system)
-  GEMINI_API_KEY     Gemini API key (or set via `amber set geminikey`)
+  AMBERCLI_BASE_URL     Chat API base URL (default: https://openrouter.ai/api/v1)
+  AMBERCLI_API_KEY      API key (or set via `amber set apikey`)
+  OPENROUTER_API_KEY   Fallback key for the default OpenRouter URL
+  OPENAI_API_KEY       Fallback key for https://api.openai.com/v1
   AMBERCLI_RAW, AMBERCLI_YES, AMBERCLI_AUTOINSTALL, AMBERCLI_GLYPHS -- see the README
 
 Examples:
@@ -51,7 +55,6 @@ EOF
 
 chosen=""
 grounding=1
-args=()
 while [ $# -gt 0 ]; do
     case "$1" in
         -m | --model)
@@ -65,14 +68,14 @@ while [ $# -gt 0 ]; do
         # version-probe fallback; relax `set -e` so that probe can't abort us.
         --version) set +e; ambercli_version; set -e; exit 0 ;;
         -h | --help) usage; exit 0 ;;
-        --) shift; while [ $# -gt 0 ]; do args+=("$1"); shift; done ;;
+        --) shift; break ;;
         -*) ambercli_die "unknown option: $1 (try --help)" ;;
-        *) args+=("$1"); shift ;;
+        # Options end at the first word: the rest, dashes included, is the question.
+        *) break ;;
     esac
 done
+args=("$@")
 export AMBERCLI_RAW AMBERCLI_YES
-
-model="${chosen:-${AMBERCLI_MODEL:-$AMBERCLI_DEFAULT_MODEL}}"
 
 question="explain what's happening here, especially any errors."
 if [ "${#args[@]}" -gt 0 ]; then
@@ -131,7 +134,7 @@ fi
 
 prompt="$question"$'\n\n--- terminal screen ---\n'"$scrubbed"
 
-builtin_system="You are a debugging assistant looking at a snapshot of an expert Linux/fish user's terminal: recent commands and their output. Skip basics. Structure your answer: 1) what went wrong (2-4 sentences, real diagnosis not a restatement of the error); 2) the fix as exact commands in fenced code blocks; 3) one line on how to confirm it worked. State assumptions if inferring. Give the most likely cause first, note others briefly. If nothing looks wrong, say so instead of inventing a problem. Ground with Google Search only if diagnosis needs current info (a known bug in a recent release, changed default behaviour), otherwise rely on the screen. Flag anything destructive or security-relevant. Respond in English."
+builtin_system="You are a debugging assistant looking at a snapshot of an expert Linux/fish user's terminal: recent commands and their output. Skip basics. Structure your answer: 1) what went wrong (2-4 sentences, real diagnosis not a restatement of the error); 2) the fix as exact commands in fenced code blocks; 3) one line on how to confirm it worked. State assumptions if inferring. Give the most likely cause first, note others briefly. If nothing looks wrong, say so instead of inventing a problem. Rely on the screen; use supplied web context when it helps diagnose recent changes or known bugs. Flag anything destructive or security-relevant. Respond in English."
 
 if [ -n "${AMBERCLI_QQ_SYSTEM:-}" ]; then
     system="$AMBERCLI_QQ_SYSTEM"
@@ -144,4 +147,4 @@ fi
 ambercli_need curl
 ambercli_ensure_jq
 
-ambercli_gemini "$system" "$prompt" "$model" "$grounding"
+ambercli_chat "$system" "$prompt" "$chosen" "$grounding"

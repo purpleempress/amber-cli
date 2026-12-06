@@ -104,9 +104,9 @@ cur_hum="$(jq -r '.current.relative_humidity_2m' <<<"$fc")"
 cur_wind="$(jq -r '.current.wind_speed_10m' <<<"$fc")"
 cur_code="$(jq -r '.current.weather_code' <<<"$fc")"
 
-printf '%s%s%s%s\n' "$AMBERCLI_BOLD" "$AMBERCLI_ACCENT" "$label" "$AMBERCLI_RESET"
+printf '%s%s%s%s\n' "$AMBERCLI_BOLD" "$AMBERCLI_ACCENT" "$(ambercli_terminal_field "$label")" "$AMBERCLI_RESET"
 printf '  %s%s%s%s, %s   feels %s%s   %s%% humidity   wind %s %s\n' \
-    "$AMBERCLI_BOLD" "$cur_t" "$t_sym" "$AMBERCLI_RESET" "$(wx_desc "$cur_code")" \
+    "$AMBERCLI_BOLD" "$(ambercli_terminal_field "$cur_t")" "$t_sym" "$AMBERCLI_RESET" "$(wx_desc "$cur_code")" \
     "$cur_feels" "$t_sym" "$cur_hum" "$cur_wind" "$w_sym"
 
 # Daily forecast (skip today's index 0; show the next few days).
@@ -120,8 +120,8 @@ while [ "$i" -lt "$days" ]; do
     code="$(jq -r ".daily.weather_code[$i]" <<<"$fc")"
     dow="$(date -d "$date" '+%a' 2>/dev/null || printf '%s' "$date")"
     printf '  %s%-3s%s  %s%2s%s / %s%-2s%s %s  %s\n' \
-        "$AMBERCLI_DIM" "$dow" "$AMBERCLI_RESET" \
-        "$AMBERCLI_BOLD" "$hi" "$AMBERCLI_RESET" "$AMBERCLI_DIM" "$lo" "$AMBERCLI_RESET" \
+        "$AMBERCLI_DIM" "$(ambercli_terminal_field "$dow")" "$AMBERCLI_RESET" \
+        "$AMBERCLI_BOLD" "$(ambercli_terminal_field "$hi")" "$AMBERCLI_RESET" "$AMBERCLI_DIM" "$(ambercli_terminal_field "$lo")" "$AMBERCLI_RESET" \
         "$t_sym" "$(wx_desc "$code")"
     i=$((i + 1))
 done

@@ -64,5 +64,5 @@ fi
 printf '%s%s%s:%s%s\n' "$AMBERCLI_BOLD" "$AMBERCLI_ACCENT" "$host" "$port" "$AMBERCLI_RESET"
 printf '  %s%s days%s  (%s)\n' "$col" "$days" "$AMBERCLI_RESET" "$note"
 printf '  %sexpires%s %s\n' "$c_grey" "$AMBERCLI_RESET" "$enddate"
-[ -n "$subject" ] && printf '  %ssubject%s %s\n' "$c_grey" "$AMBERCLI_RESET" "$subject"
-[ -n "$issuer" ]  && printf '  %sissuer %s %s\n' "$c_grey" "$AMBERCLI_RESET" "$issuer"
+[ -n "$subject" ] && printf '  %ssubject%s %s\n' "$c_grey" "$AMBERCLI_RESET" "$(ambercli_terminal_field "$subject")"
+[ -n "$issuer" ]  && printf '  %sissuer %s %s\n' "$c_grey" "$AMBERCLI_RESET" "$(ambercli_terminal_field "$issuer")"

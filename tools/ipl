@@ -42,7 +42,7 @@ while IFS= read -r ip; do
     [ -n "$ip" ] || continue
     printf '\n%s[+]%s Lookup for: %s%s%s\n' \
         "$AMBERCLI_BOLD" "$AMBERCLI_RESET" "$AMBERCLI_DIM" "$ip" "$AMBERCLI_RESET"
-    curl -s "$AMBERCLI_IPWHOIS_API_BASE/$ip" | jq '{
+    curl -s "$AMBERCLI_IPWHOIS_API_BASE/$ip" | jq --ascii-output '{
         ip, country, region, city, latitude, longitude,
         connection: .connection,
         timezone: .timezone.id

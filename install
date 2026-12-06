@@ -17,7 +17,8 @@ if [ -z "${BASH_VERSION:-}" ]; then
     if [ -f "$0" ]; then
         exec bash "$0" "$@"
     elif command -v curl >/dev/null 2>&1; then
-        exec bash -c "$(curl -fsSL "$AMBERCLI_INSTALL_URL")" install "$@"
+        bootstrap="$(curl -q -fsSL "$AMBERCLI_INSTALL_URL")" || exit 1
+        exec bash -c "$bootstrap" install "$@"
     else
         echo "amber: the installer needs bash, and curl isn't available to re-fetch." >&2
         echo "Re-run with: curl -fsSL $AMBERCLI_INSTALL_URL | bash" >&2
@@ -25,37 +26,226 @@ if [ -z "${BASH_VERSION:-}" ]; then
     fi
 fi
 
+# Keep the release verifier in this reviewed bootstrap. The installed CLI
+# sources these same definitions when it updates or verifies an MOTD.
+AMBERCLI_SIGNING_FPR="00FC77A24586FC735DA4AB26BE7CF33811ED73D4"
+
+_ambercli_signing_key() {
+    cat <<'AMBERCLI_PUBKEY_EOF'
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEY06UnhYJKwYBBAHaRw8BAQdAzowPca0ltlg4aWCLol3ZQrw6BVXTYJC2OHK9
+rETGVpW0GWFtYmVyIDxhbWJlckBmbG91cmlzaC5jaD6IkwQTFgoAOxYhBAD8d6JF
+hvxzXaSrJr588zgR7XPUBQJjTpSeAhsDBQsJCAcCAiICBhUKCQgLAgQWAgMBAh4H
+AheAAAoJEL588zgR7XPUs5YA/R29Bhfe0rDRgN6gRSKdOE/OQM2C8BcBGITXrYDE
+HEJQAQCqAH7ynlxIZatIm0xzRj73qux20l/3LwPJEi2hVGiUALg4BGNOlJ4SCisG
+AQQBl1UBBQEBB0CCf2rsmLfZ9i+FOhiqSjDhV7/GFoq3RCvkf9fay2wTaAMBCAeI
+eAQYFgoAIBYhBAD8d6JFhvxzXaSrJr588zgR7XPUBQJjTpSeAhsMAAoJEL588zgR
+7XPUUnsBAOmMrr1XfOTOOMnRHamz3cXHnwGdy0CQLqvkZdsIfVlYAQDWVk5wMlm/
+D5daEhJ0NtlpyeO/HfvMgATo8up3p+0/BrgzBGNOlqUWCSsGAQQB2kcPAQEHQAu8
+HFJZ1N5cjwu89sw8w1/vZwBD+AG2x0YZ/1HJx1HQiO8EGBYKACAWIQQA/HeiRYb8
+c12kqya+fPM4Ee1z1AUCY06WpQIbIgCBCRC+fPM4Ee1z1HYgBBkWCgAdFiEErby6
+L9fj4w2clOGfC17XfdRHRIcFAmNOlqUACgkQC17XfdRHRIcfWwEA3LlnXZp6dATY
+IzlkU+bKaxrGHoZKBx284vw/hXjt46wA/1OdxuVfuxy6Onx5y086sIfP9H5CQDNM
+aaBlLeXrweIPozoA/RSnkfW8gimjfwsDO/XQzvZoXXHrUtgULi5PuTNSDU9CAP4i
+QUHOzs5z1g21O34r3rRGsgLhUEM02OcvoxenhZ3XDrgzBGNOlrUWCSsGAQQB2kcP
+AQEHQMDopueSEioB3PflWno++21W5NPnp30KokRggHp6CseeiO8EGBYKACAWIQQA
+/HeiRYb8c12kqya+fPM4Ee1z1AUCY06WtQIbAgCBCRC+fPM4Ee1z1HYgBBkWCgAd
+FiEEz8udeVMvbwBLkTVRqSVU/08NL3oFAmNOlrUACgkQqSVU/08NL3oJFQEAlE5q
+u7v9pbEyYlm5MV1T/ChHdl4u6ecCPxefRzfVutcA/joi26Tl+pBc2fOIZQ/2nnKK
+ED2KylguobjbeC1Ryl4M4G0A/0S7OJuYOCCZzQFfyRDfVVjHn7HkttHO9vuOAAiI
+CJQtAP9h/J7Lt/San0H35y1PCWqTZozJv3Si1NPk/FSmKVc0Bw==
+=wJoS
+-----END PGP PUBLIC KEY BLOCK-----
+AMBERCLI_PUBKEY_EOF
+}
+
+# safe.directory: a system install is owned by root, and Git otherwise refuses
+# to read another user's repository. Only this exact checkout is trusted.
+_ambercli_git() {
+    command git --no-replace-objects -C "$1" -c safe.directory="$1" -c core.hooksPath=/dev/null "${@:2}"
+}
+
+_ambercli_release_error() {
+    printf 'amber: %s\n' "$*" >&2
+    return 1
+}
+
+# Turn fatal signals into exits so the caller's EXIT trap cleans up.
+_ambercli_exit_on_signals() {
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+}
+
+# Lock the parent for bootstrap, reinstall and update. The same directory
+# exists before a staged install is published and after it is in service.
+_ambercli_release_lock() {
+    command -v flock >/dev/null || { _ambercli_release_error 'flock is required'; return 1; }
+    exec {AMBERCLI_RELEASE_LOCK_FD}<"${1%/*}" || return 1
+    flock -x "$AMBERCLI_RELEASE_LOCK_FD"
+}
+
+_ambercli_latest_tag_oid() {
+    _ambercli_git "$1" for-each-ref --count=1 --sort=-version:refname \
+        --format='%(objectname)' 'refs/tags/v[0-9]*'
+}
+
+# Return the commit bound to this immutable tag or commit object. Branch
+# targets must be signed commits and stable targets must be signed tags.
+_ambercli_verified_commit() (
+    local repo="$1" oid="$2" kind="$3" commit keyring imported status
+    [[ "$oid" =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]] || return 1
+    commit="$(_ambercli_git "$repo" rev-parse --verify "$oid^{commit}")" || return 1
+    if [ "${AMBERCLI_NO_VERIFY:-0}" = 1 ]; then
+        printf 'amber: WARNING: signature verification bypassed (--no-verify).\n' >&2
+        printf '%s\n' "$commit"
+        return
+    fi
+
+    [ "$(_ambercli_git "$repo" cat-file -t "$oid")" = "$kind" ] || {
+        _ambercli_release_error "expected a signed $kind at $oid"
+        return 1
+    }
+    command -v gpg >/dev/null || { _ambercli_release_error 'gpg is required'; return 1; }
+    keyring="$(mktemp -d)" || return 1
+    trap 'rm -rf -- "$keyring"' EXIT
+    _ambercli_exit_on_signals
+    _ambercli_signing_key | gpg --homedir "$keyring" --no-options --batch --quiet --import 2>/dev/null \
+        || { _ambercli_release_error 'could not import the bundled release key'; return 1; }
+    imported="$(gpg --homedir "$keyring" --no-options --batch --with-colons --fingerprint \
+        | awk -F: '$1 == "pub" { primary = 1; next } primary && $1 == "fpr" { print $10; primary = 0 }')" || return 1
+    [ "$imported" = "$AMBERCLI_SIGNING_FPR" ] || {
+        _ambercli_release_error 'bundled release key does not match the pin'
+        return 1
+    }
+    if ! status="$(GNUPGHOME="$keyring" _ambercli_git "$repo" -c gpg.program=gpg \
+        -c gpg.openpgp.program=gpg -c gpg.ssh.program=false -c gpg.x509.program=false \
+        "verify-$kind" --raw "$oid" 2>&1)" ||
+        ! awk -v pin="$AMBERCLI_SIGNING_FPR" '
+            $1 == "[GNUPG:]" && $2 == "VALIDSIG" && ($3 == pin || (NF == 12 && $12 == pin)) { valid = 1 }
+            $1 == "[GNUPG:]" && $2 ~ /^(BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)$/ { bad = 1 }
+            END { exit !(valid && !bad) }' <<<"$status"; then
+        _ambercli_release_error "signature verification failed for $kind $oid (expected $AMBERCLI_SIGNING_FPR)"
+        return 1
+    fi
+    printf '%s\n' "$commit"
+)
+
+_ambercli_apply_commit() {
+    local repo="$1" commit="$2" branch="${3:-}" fresh="${4:-0}" previous status index_tree expected_tree
+    local checkout_args=(--detach "$commit")
+    if [ "$fresh" = 0 ]; then
+        status="$(_ambercli_git "$repo" status --porcelain --untracked-files=no)" || return 1
+        [ -z "$status" ] || { _ambercli_release_error 'checkout has tracked changes'; return 1; }
+        _ambercli_check_worktree "$repo" HEAD || return 1
+    fi
+    if [ -n "$branch" ]; then
+        if previous="$(_ambercli_git "$repo" rev-parse -q --verify "refs/heads/$branch")"; then
+            _ambercli_git "$repo" merge-base --is-ancestor "$previous" "$commit" || {
+                _ambercli_release_error "refusing a non-fast-forward update of $branch"
+                return 1
+            }
+        fi
+        checkout_args=(-B "$branch" "$commit")
+    fi
+    _ambercli_git "$repo" checkout --quiet --no-overwrite-ignore "${checkout_args[@]}" || return 1
+    status="$(_ambercli_git "$repo" status --porcelain --untracked-files=no)" || return 1
+    index_tree="$(_ambercli_git "$repo" write-tree)" || return 1
+    expected_tree="$(_ambercli_git "$repo" rev-parse --verify "$commit^{tree}")" || return 1
+    if [ "$(_ambercli_git "$repo" rev-parse --verify HEAD)" != "$commit" ] ||
+        [ "$index_tree" != "$expected_tree" ] || [ -n "$status" ]; then
+        _ambercli_release_error 'checkout does not match the verified commit'
+        return 1
+    fi
+    _ambercli_check_worktree "$repo" "$commit"
+}
+
+# Verify OID as a signed KIND, check it out (on BRANCH, tracking REF when
+# given) and print the commit. Shared by install and `amber update`.
+_ambercli_checkout_release() {
+    local repo="$1" oid="$2" kind="$3" branch="${4:-}" ref="${5:-}" fresh="${6:-0}" commit
+    commit="$(_ambercli_verified_commit "$repo" "$oid" "$kind")" || return 1
+    _ambercli_apply_commit "$repo" "$commit" "$branch" "$fresh" || return 1
+    if [ -n "$ref" ]; then
+        _ambercli_git "$repo" branch --quiet --set-upstream-to="$ref" "$branch" || return 1
+    fi
+    printf '%s\n' "$commit"
+}
+
+# Compare materialized bytes directly. Git status can consider a filtered,
+# assumed unchanged, or absent sparse-checkout file clean.
+_ambercli_check_worktree() {
+    local repo="$1" commit="$2" listing entry meta path file mode oid actual i
+    local paths=() files=() oids=() hashes=()
+    listing="$(_ambercli_git "$repo" ls-tree --format='%(objectmode)' "$commit" -- amber lib)" || return 1
+    [ "$listing" = $'100755\n100644' ] || {
+        _ambercli_release_error 'release must track the executable amber and its regular lib'
+        return 1
+    }
+    while IFS= read -r -d '' entry; do
+        meta="${entry%%$'\t'*}"
+        path="${entry#*$'\t'}"
+        mode="${meta%% *}"
+        oid="${meta##* }"
+        file="$repo/$path"
+        case "$mode" in
+            100644 | 100755)
+                # Hashed below in one batch, which reads newline-separated paths.
+                [[ "$path" != *$'\n'* ]] || { _ambercli_release_error "unsupported tracked path: $path"; return 1; }
+                [ -f "$file" ] && [ ! -L "$file" ] || return 1
+                [ "$mode" != 100755 ] || [ -x "$file" ] || return 1
+                paths+=("$path") files+=("$file") oids+=("$oid")
+                ;;
+            120000)
+                [ -L "$file" ] || return 1
+                actual="$(readlink -n -- "$file" | _ambercli_git "$repo" hash-object --stdin)" || return 1
+                [ "$actual" = "$oid" ] || { _ambercli_release_error "working file differs from Git: $path"; return 1; }
+                ;;
+            *) _ambercli_release_error "unsupported tracked entry: $path"; return 1 ;;
+        esac
+    done < <(_ambercli_git "$repo" ls-tree -rz "$commit")
+    [ "${#files[@]}" -gt 0 ] || return 0
+    mapfile -t hashes < <(printf '%s\n' "${files[@]}" |
+        _ambercli_git "$repo" hash-object --no-filters --stdin-paths)
+    [ "${#hashes[@]}" -eq "${#files[@]}" ] || return 1
+    for i in "${!oids[@]}"; do
+        [ "${hashes[i]}" = "${oids[i]}" ] || {
+            _ambercli_release_error "working file differs from Git: ${paths[i]}"
+            return 1
+        }
+    done
+}
+
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then
+    return 0
+fi
+
 set -euo pipefail
-
 AMBERCLI_REPO_URL="https://github.com/purpleempress/amber-cli.git"
-
-# --- pinned trust anchor -----------------------------------------------------
-# This is what you (the human running `curl ... | bash`) inspect over https.
-# Releases are trusted ONLY if signed by this key. MUST match the copy in lib
-# (we assert that below). Replace the placeholder with the real release-key
-# fingerprint before real use; until then, verification HARD-FAILS unless
-# --no-verify is passed.
-INSTALL_SIGNING_FPR="00FC77A24586FC735DA4AB26BE7CF33811ED73D4"
-
-AMBERCLI_PROG=install
-export AMBERCLI_PROG
+export AMBERCLI_PROG=install
 
 # --- arg parse ---------------------------------------------------------------
-WANT_SYSTEM=0
+WANT_SYSTEM=''  # 1 = --system, 0 = --user, empty = decide below
 for arg in "$@"; do
     case "$arg" in
         --system) WANT_SYSTEM=1 ;;
+        --user) WANT_SYSTEM=0 ;;
         --no-verify) export AMBERCLI_NO_VERIFY=1 ;;
         -h | --help)
             cat <<'EOF'
 amber installer
 
 Usage:
-  install [--system] [--no-verify]
+  install [--system | --user] [--no-verify]
 
-  (default)     per-user install into ~/.local/share/amber, links into ~/.local/bin
-  --system      system install into /usr/local/lib/amber, links into /usr/local/bin (sudo)
+  --system      system install into /usr/local/lib/amber, links into /usr/local/bin
+                (re-runs the installer with sudo when you are not root)
+  --user        per-user install into ~/.local/share/amber, links into ~/.local/bin
   --no-verify   skip GPG signature verification (DISCOURAGED -- dev/bootstrap only)
+
+With neither flag: root installs system-wide; other users are asked whether
+to install system-wide (with sudo) and otherwise get a per-user install.
 
 Honours $AMBERCLI_PREFIX (highest precedence): LIB=$AMBERCLI_PREFIX/lib/amber, BIN=$AMBERCLI_PREFIX/bin
 EOF
@@ -64,6 +254,45 @@ EOF
         *) printf 'install: unknown option: %s\n' "$arg" >&2; exit 1 ;;
     esac
 done
+
+# --- system-wide or per-user ------------------------------------------------
+# Re-run this installer as root. A file is re-run in place; a piped installer
+# (curl | bash) has no file, so it is fetched again like the sh preamble does.
+_ambercli_install_with_sudo() {
+    command -v sudo >/dev/null || {
+        _ambercli_release_error 'a system-wide install needs root, and sudo was not found (re-run as root, or use --user)'
+        exit 1
+    }
+    printf 'install: re-running with sudo for a system-wide install\n' >&2
+    if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+        exec sudo -- bash "${BASH_SOURCE[0]}" --system "$@"
+    fi
+    command -v curl >/dev/null || { _ambercli_release_error 'curl is required'; exit 1; }
+    bootstrap="$(curl -q -fsSL "$AMBERCLI_INSTALL_URL")" || exit 1
+    exec sudo -- bash -c "$bootstrap" install --system "$@"
+}
+
+# $AMBERCLI_PREFIX picks the location itself, so it needs no choice or root.
+if [ -z "${AMBERCLI_PREFIX:-}" ]; then
+    if [ "$(id -u)" = 0 ]; then
+        : "${WANT_SYSTEM:=1}"
+    else
+        if [ -z "$WANT_SYSTEM" ]; then
+            WANT_SYSTEM=0
+            # Read the answer from the terminal: with curl | bash, stdin is
+            # the script. Without a terminal, keep the per-user default.
+            if { : </dev/tty; } 2>/dev/null; then
+                printf 'Install amber system-wide for all users? This uses sudo. [y/N] ' >&2
+                read -r reply </dev/tty || reply=''
+                case "$reply" in
+                    y | Y | yes | YES | Yes) WANT_SYSTEM=1 ;;
+                esac
+            fi
+        fi
+        if [ "$WANT_SYSTEM" = 1 ]; then _ambercli_install_with_sudo "$@"; fi
+    fi
+fi
+WANT_SYSTEM="${WANT_SYSTEM:-0}"
 
 # --- path resolution ----------------------------------------
 if [ -n "${AMBERCLI_PREFIX:-}" ]; then
@@ -77,97 +306,79 @@ else
     BIN_DIR="$HOME/.local/bin"
 fi
 
-# --- clone or fetch ----------------------------------------------------------
-# Idempotent and SAFE: a fresh clone just copies files; an existing checkout is
-# only FETCHED (no merge) so unverified upstream code never enters the working
-# tree before it is verified. Sets WAS_CLONE.
-WAS_CLONE=0
-clone_or_fetch() {
-    if ! command -v git >/dev/null 2>&1; then
-        printf 'install: git is required but not found; install it and retry\n' >&2
+# Fetch without checkout. On a fresh install nothing is published until the
+# fetched objects have been verified and the selected tree is ready.
+command -v git >/dev/null || { _ambercli_release_error 'git is required'; exit 1; }
+LIB_DIR="$(realpath -m -- "$LIB_DIR")"
+mkdir -p -- "$(dirname -- "$LIB_DIR")"
+_ambercli_release_lock "$LIB_DIR"
+checkout="$LIB_DIR"
+stage=''
+fresh=0
+trap 'if [ -n "$stage" ]; then rm -rf -- "$stage"; fi' EXIT
+_ambercli_exit_on_signals
+
+if [ -d "$LIB_DIR/.git" ]; then
+    _ambercli_git "$checkout" fetch --tags --quiet origin
+else
+    if [ -e "$LIB_DIR" ] || [ -L "$LIB_DIR" ]; then
+        _ambercli_release_error "install destination already exists: $LIB_DIR"
         exit 1
     fi
-    if [ -d "$LIB_DIR/.git" ]; then
-        printf 'install: fetching updates in %s\n' "$LIB_DIR" >&2
-        git -C "$LIB_DIR" fetch --tags --quiet origin || {
-            printf 'install: git fetch failed in %s\n' "$LIB_DIR" >&2
-            exit 1
-        }
-    else
-        printf 'install: cloning amber into %s\n' "$LIB_DIR" >&2
-        mkdir -p "$(dirname "$LIB_DIR")"
-        git clone --quiet "$AMBERCLI_REPO_URL" "$LIB_DIR"
-        WAS_CLONE=1
-    fi
-}
+    stage="$(mktemp -d "${LIB_DIR}.stage.XXXXXXXX")"
+    checkout="$stage/amber"
+    git -c core.hooksPath=/dev/null clone --no-checkout --quiet -- "$AMBERCLI_REPO_URL" "$checkout"
+    fresh=1
+fi
 
-relink() {
-    # Canonical relink: amber + all tools symlinked into BIN_DIR (dynamic).
-    if [ "$WANT_SYSTEM" = 1 ]; then
-        "$LIB_DIR/amber" link --system
-    else
-        "$LIB_DIR/amber" link
-    fi
-}
+oid="$(_ambercli_latest_tag_oid "$checkout")"
+kind=tag
+branch=''
+ref=''
+if [ -z "$oid" ]; then
+    kind=commit
+    # Fresh clones record origin/HEAD. Older installations may lack that
+    # symbolic ref, in which case main is the supported branch fallback.
+    ref="$(_ambercli_git "$checkout" symbolic-ref -q refs/remotes/origin/HEAD || printf refs/remotes/origin/main)"
+    oid="$(_ambercli_git "$checkout" show-ref --verify --hash "$ref")"
+    branch="${ref#refs/remotes/origin/}"
+fi
+_ambercli_checkout_release "$checkout" "$oid" "$kind" "$branch" "$ref" "$fresh" >/dev/null
 
-# --- run ---------------------------------------------------------------------
-clone_or_fetch
-
-# Source the freshly-checked-out lib for the helpers (defs + config only -- this
-# is NOT yet running the toolkit). lib is `set -e` safe to source.
+# No fetched shell code runs until the exact selected commit is checked out.
 # shellcheck source=lib
-. "$LIB_DIR/lib"
-
-# Detect drift between the fingerprint the human read here and the one lib
-# actually enforces.
-if [ "$INSTALL_SIGNING_FPR" != "$AMBERCLI_SIGNING_FPR" ]; then
-    printf 'install: AMBERCLI_SIGNING_FPR in install and lib disagree -- out of sync; aborting.\n' >&2
-    exit 1
-fi
-
-# --- VERIFY before symlinking or running anything ----------------------------
-# Resolve the target ref: latest signed release tag if any; else the freshly
-# fetched tip (FETCH_HEAD) for a refresh, or HEAD for a fresh clone.
-TARGET="$(git -C "$LIB_DIR" tag -l 'v[0-9]*' | sort -V | tail -n1)"
-if [ -z "$TARGET" ]; then
-    if [ "$WAS_CLONE" = 1 ]; then TARGET="HEAD"; else TARGET="FETCH_HEAD"; fi
-fi
-
-# ambercli_verify_ref hard-fails (refuses) on a bad/unsigned/wrong-key ref, leaving
-# nothing on PATH; it self-bypasses LOUDLY when --no-verify / $AMBERCLI_NO_VERIFY=1.
-ambercli_verify_ref "$TARGET"
-
-# Only now (verified) move the working tree onto the target.
-if git -C "$LIB_DIR" rev-parse -q --verify "refs/tags/$TARGET" >/dev/null 2>&1; then
-    git -C "$LIB_DIR" checkout --quiet "$TARGET"
-elif [ "$WAS_CLONE" != 1 ]; then
-    git -C "$LIB_DIR" merge --ff-only --quiet FETCH_HEAD || {
-        printf 'install: refusing non-fast-forward update of %s; resolve manually\n' "$LIB_DIR" >&2
-        exit 1
-    }
-fi
-
+. "$checkout/lib"
 ambercli_need curl
 ambercli_ensure_jq
 
-# Optional tools -- note only.
-for opt in sd glow; do
-    command -v "$opt" >/dev/null 2>&1 || \
-        printf 'install: note -- optional tool "%s" not found (nicer rendering when present)\n' "$opt" >&2
-done
+if [ "$fresh" = 1 ]; then
+    mv -T -- "$checkout" "$LIB_DIR"
+fi
 
-relink
+# The verified checkout owns tool discovery and linking.
+link_args=()
+if [ "$WANT_SYSTEM" = 1 ]; then link_args=(--system); fi
+AMBERCLI_NO_UPDATE_CHECK=1 "$LIB_DIR/amber" link "${link_args[@]}"
 
-mkdir -p "$AMBERCLI_CONFIG_DIR"
+# Config and API keys are per user. A system install runs as root (often via
+# sudo, which may keep the caller's $HOME), so it leaves config alone; each
+# user sets a key with `amber set apikey`.
+if [ "$WANT_SYSTEM" != 1 ]; then
+    mkdir -p "$AMBERCLI_CONFIG_DIR"
+fi
 
-# Offer (don't force) a key prompt when interactive and no key set.
-if [ -z "$(ambercli_config_get geminikey 2>/dev/null)" ] && [ -t 0 ]; then
-    printf '\nNo Gemini API key configured. Set one now? [y/N] ' >&2
-    read -r reply </dev/tty 2>/dev/null || reply=""
-    case "$reply" in
-        y | Y | yes | YES | Yes) ambercli_config_set geminikey ;;
-        *) printf 'install: skipped -- set it later with: amber set geminikey\n' >&2 ;;
-    esac
+# Offer the optional key prompt. The selected release (the latest tag) can
+# predate the OpenRouter config, whose lib has none of these functions.
+if [ "$WANT_SYSTEM" != 1 ] && [ -t 0 ] && declare -F ambercli_llm_base_url ambercli_confirm >/dev/null; then
+    llm_base="$(ambercli_llm_base_url)"
+    if [ "$llm_base" = "$AMBERCLI_OPENROUTER_BASE_URL" ] && [ -z "$(ambercli_llm_api_key "$llm_base")" ]; then
+        printf '\n' >&2
+        if ambercli_confirm 'No OpenRouter API key configured. Set one now?'; then
+            ambercli_config_set apikey
+        else
+            printf 'install: skipped -- set it later with: amber set apikey\n' >&2
+        fi
+    fi
 fi
 
 # --- PATH check (instruct, don't silently edit) ------------------------------
@@ -186,7 +397,12 @@ esac
 printf '\n%s\n' "amber: install complete."
 printf '  library:  %s\n' "$LIB_DIR"
 printf '  bindir:   %s\n' "$BIN_DIR"
-printf '  config:   %s\n' "$AMBERCLI_CONFIG_DIR"
+if [ "$WANT_SYSTEM" = 1 ]; then
+    printf '  config:   per user -- each user runs: amber set apikey\n'
+    printf '  update:   sudo amber update\n'
+else
+    printf '  config:   %s\n' "$AMBERCLI_CONFIG_DIR"
+fi
 if [ -n "$path_line" ]; then
     printf '\n  %s is not on your PATH. Add this to your shell config:\n' "$BIN_DIR"
     printf '    %s\n' "$path_line"

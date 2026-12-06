@@ -7,23 +7,24 @@ export AMBERCLI_PROG=ask
 _self="$(readlink -f "$0")"
 AMBERCLI_LIB_DIR="$(dirname "$(dirname "$_self")")"
 [ -r "$AMBERCLI_LIB_DIR/lib" ] || { printf 'ask: cannot find lib at %s\n' "$AMBERCLI_LIB_DIR/lib" >&2; exit 1; }
-# lib's final line is a `[ -f env ] && . env` guard that returns nonzero when
-# no env file exists; relax `set -e` across the source so that benign return
-# can't abort the tool. lib aborts on real errors via ambercli_die/exit itself.
 # shellcheck source=../lib
-set +e; . "$AMBERCLI_LIB_DIR/lib"; set -e
+. "$AMBERCLI_LIB_DIR/lib"
 
 usage() {
     cat <<'EOF'
-ask -- terminal assistant (Gemini, optionally Google-grounded)
+ask -- terminal assistant (OpenAI-compatible; OpenRouter by default)
 
 Usage:
   ask [options] <question>
   <command> | ask [options] <question>
 
+Options go right after the command. From the first word of the question on,
+everything is part of the question, including words that look like options.
+Use -- before a question that itself starts with "-".
+
 Options:
-  -m, --model <id>   Gemini model id (default: $AMBERCLI_MODEL or built-in)
-      --no-search    Disable Google Search grounding
+  -m, --model <id>   Chat model id (default: $AMBERCLI_MODEL or OpenRouter default)
+      --no-search    Disable OpenRouter web search (enabled by default)
       --raw          Raw output: no ANSI rendering, no citations
       --yes          Assume yes to prompts (e.g. jq install)
       --version      Print amber version and exit
@@ -32,10 +33,13 @@ Options:
 Reads stdin as extra context when stdin is not a TTY.
 
 Environment:
-  AMBERCLI_MODEL        Default Gemini model id
+  AMBERCLI_MODEL        Default chat model id
   AMBERCLI_SYSTEM       Override ask's system prompt
   AMBERCLI_CONFIG_DIR   Config dir (system-prompt file: <dir>/system)
-  GEMINI_API_KEY     Gemini API key (or set via `amber set geminikey`)
+  AMBERCLI_BASE_URL     Chat API base URL (default: https://openrouter.ai/api/v1)
+  AMBERCLI_API_KEY      API key (or set via `amber set apikey`)
+  OPENROUTER_API_KEY   Fallback key for the default OpenRouter URL
+  OPENAI_API_KEY       Fallback key for https://api.openai.com/v1
   AMBERCLI_RAW, AMBERCLI_YES, AMBERCLI_AUTOINSTALL, AMBERCLI_GLYPHS -- see the README
 
 Examples:
@@ -47,7 +51,6 @@ EOF
 
 chosen=""
 grounding=1
-args=()
 while [ $# -gt 0 ]; do
     case "$1" in
         -m | --model)
@@ -61,14 +64,14 @@ while [ $# -gt 0 ]; do
         # version-probe fallback; relax `set -e` so that probe can't abort us.
         --version) set +e; ambercli_version; set -e; exit 0 ;;
         -h | --help) usage; exit 0 ;;
-        --) shift; while [ $# -gt 0 ]; do args+=("$1"); shift; done ;;
+        --) shift; break ;;
         -*) ambercli_die "unknown option: $1 (try --help)" ;;
-        *) args+=("$1"); shift ;;
+        # Options end at the first word: the rest, dashes included, is the question.
+        *) break ;;
     esac
 done
+args=("$@")
 export AMBERCLI_RAW AMBERCLI_YES
-
-model="${chosen:-${AMBERCLI_MODEL:-$AMBERCLI_DEFAULT_MODEL}}"
 
 question=""
 if [ "${#args[@]}" -gt 0 ]; then
@@ -93,7 +96,7 @@ else
     prompt="$ctx"
 fi
 
-builtin_system="You are a terminal assistant for an expert Linux user. Be terse: lead with the answer or command, minimal explanation. No preamble or closing summary. Assume deep technical knowledge. Put commands in fenced code blocks. Ground with Google Search only when the answer depends on current info, otherwise answer directly. Flag anything destructive or security-relevant. Respond in English."
+builtin_system="You are a terminal assistant for an expert Linux user. Be terse: lead with the answer or command, minimal explanation. No preamble or closing summary. Assume deep technical knowledge. Put commands in fenced code blocks. Use supplied web context when relevant; otherwise answer directly. Flag anything destructive or security-relevant. Respond in English."
 
 if [ -n "${AMBERCLI_SYSTEM:-}" ]; then
     system="$AMBERCLI_SYSTEM"
@@ -106,4 +109,4 @@ fi
 ambercli_need curl
 ambercli_ensure_jq
 
-ambercli_gemini "$system" "$prompt" "$model" "$grounding"
+ambercli_chat "$system" "$prompt" "$chosen" "$grounding"

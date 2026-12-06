@@ -19,6 +19,20 @@
 # ---------------------------------------------------------------------------
 # colour helpers -- raw 256-colour SGR for exact parity with .bash_prompt.
 # ---------------------------------------------------------------------------
+set -l amber_prompt_file (readlink -f -- (status filename))
+set -g __amber_prompt_encoder (dirname -- (dirname -- "$amber_prompt_file"))/terminal-text
+
+# Runs on every prompt: printable ASCII passes through unchanged, so only
+# other text goes through the encoder process.
+function __ambercli_prompt_text
+    if string match -qr -- '^[ -~]*$' "$argv[1]"
+        printf '%s' "$argv[1]"
+        return
+    end
+    printf '%s' "$argv[1]" | "$__amber_prompt_encoder" 2>/dev/null
+    or printf '[unavailable]'
+end
+
 function __ambercli_color --argument-names n
     printf '\e[38;5;%sm' $n
 end
@@ -112,7 +126,7 @@ function __ambercli_git_segment
     set -l col 113 # clean
     test -n "$dirty"; and set col 214 # dirty
     __ambercli_color $col
-    printf ' %s%s' $branch $dirty
+    printf ' %s%s' (__ambercli_prompt_text "$branch") $dirty
     __ambercli_reset
 end
 
@@ -120,7 +134,7 @@ end
 function __ambercli_venv_segment
     test -n "$VIRTUAL_ENV"; or return
     __ambercli_color 75
-    printf ' (%s)' (basename $VIRTUAL_ENV)
+    printf ' (%s)' (__ambercli_prompt_text (string replace -r '^.*/' '' -- "$VIRTUAL_ENV" | string collect -N))
     __ambercli_reset
 end
 
@@ -156,22 +170,26 @@ function fish_prompt
     __ambercli_color 245
     printf '['
     __ambercli_color 141
-    printf '%s' (whoami)
+    __ambercli_prompt_text (whoami)
     __ambercli_color 245
     printf '@'
     __ambercli_color $host
-    printf '%s' (hostname -s)
+    __ambercli_prompt_text (hostname -s)
     __ambercli_color 245
     printf ']'
     __ambercli_reset
 
     # space + path in blue 75. We replicate bash's \w exactly: the FULL cwd,
     # with a leading $HOME collapsed to ~ (NOT fish's abbreviating prompt_pwd).
-    set -l wd $PWD
-    if test "$wd" = "$HOME"
+    set -l wd (__ambercli_prompt_text "$PWD")
+    set -l home (__ambercli_prompt_text "$HOME")
+    if test "$PWD" = "$HOME"
         set wd '~'
-    else if string match -q -- "$HOME/*" "$wd"
-        set wd '~'(string sub -s (math (string length "$HOME") + 1) -- "$wd")
+    else
+        set -l home_prefix (string replace -r '/$' '' -- "$home")/
+        if test (string sub -l (string length -- "$home_prefix") -- "$wd") = "$home_prefix"
+            set wd '~/'(string sub -s (math (string length -- "$home_prefix") + 1) -- "$wd")
+        end
     end
     printf ' '
     __ambercli_color 75

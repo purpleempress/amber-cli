@@ -3,14 +3,30 @@
 # ~/.bash_prompt  :3
 # context-aware colourful prompt
 #
-# save this file ON THE BOX as ~/.bash_prompt (leading dot!), then load it
+# Keep this file in the checkout with terminal-text, then load it
 # from ~/.bashrc with:
-#   [[ -f ~/.bash_prompt ]] && source ~/.bash_prompt
+#   source /path/to/amber/prompts/prompt.bash
 # reload while tweaking with:  source ~/.bash_prompt
 #
 # colour reference (256-colour palette):
 #   214 amber   208 orange   220 gold   245 grey
 #    75  blue   113 green    196 red
+
+_amber_prompt_file="$(readlink -f -- "${BASH_SOURCE[0]}")"
+_amber_prompt_encoder="${_amber_prompt_file%/prompts/*}/terminal-text"
+# Runs on every prompt: skip the encoder process unless the text contains a
+# C0, DEL or C1 byte, the only bytes terminal-text changes.
+_amber_prompt_text() {
+    local LC_ALL=C pattern=$'*[\001-\037\177-\237]*'
+    # shellcheck disable=SC2053  # $pattern is a glob
+    if [[ "$1" != $pattern ]]; then
+        printf '%s' "$1"
+    else
+        printf '%s' "$1" | "$_amber_prompt_encoder" 2>/dev/null || printf '[unavailable]'
+    fi
+}
+_amber_prompt_user="$(_amber_prompt_text "$(id -un)")"
+_amber_prompt_host="$(_amber_prompt_text "${HOSTNAME%%.*}")"
 
 # ---------------------------------------------------------------------------
 # colour escapes for the segments.
@@ -111,13 +127,13 @@ _git_context() {
     fi
     col=$_C_green                        # clean
     [[ -n "$dirty" ]] && col=$_C_amber   # dirty
-    _ctx+="${col} ${branch}${dirty}${_C_reset}"
+    _ctx+="${col} $(_amber_prompt_text "$branch")${dirty}${_C_reset}"
 }
 
 # python venv: free, the var is already set.
 _venv_context() {
     [[ -n "${VIRTUAL_ENV:-}" ]] || return
-    _ctx+="${_C_blue} (${VIRTUAL_ENV##*/})${_C_reset}"
+    _ctx+="${_C_blue} ($(_amber_prompt_text "${VIRTUAL_ENV##*/}"))${_C_reset}"
 }
 
 # ssh marker: "you are not on your laptop." pure env check.
@@ -153,7 +169,7 @@ _bash_right_prompt() {
     [[ "$cols" =~ ^[0-9]+$ ]] || return
     local txt
     txt=$(date +%H:%M)
-    [[ -n "${VIRTUAL_ENV:-}" ]] && txt+=" (${VIRTUAL_ENV##*/})"
+    [[ -n "${VIRTUAL_ENV:-}" ]] && txt+=" ($(_amber_prompt_text "${VIRTUAL_ENV##*/}"))"
     local len=${#txt}
     # need room for the text plus a little breathing space; bail if too narrow.
     (( cols >= len + 2 )) || return
@@ -168,6 +184,14 @@ _bash_right_prompt() {
 # ---------------------------------------------------------------------------
 _prompt_context() {
     local code=$?
+    local display_path="$PWD"
+    if [[ "$PWD" == "$HOME" ]]; then
+        display_path='~'
+    elif [[ "$PWD" == "${HOME%/}/"* ]]; then
+        # shellcheck disable=SC2088  # display a literal tilde
+        display_path='~/'"${PWD#"${HOME%/}/"}"
+    fi
+    _amber_prompt_path="$(_amber_prompt_text "$display_path")"
     _ctx=""
     [[ "$code" -ne 0 ]] && _ctx+="${_C_red} ${_G_cross} ${code}${_C_reset}"
     _docker_context
@@ -187,4 +211,4 @@ PROMPT_COMMAND=_prompt_context
 # layout:  [user@host] /path <segments>
 #          $
 # ---------------------------------------------------------------------------
-PS1='\[\e[38;5;245m\]['"${_C_accent}"'\u\[\e[38;5;245m\]@'"${_C_host}"'\h\[\e[38;5;245m\]]\[\e[0m\] \[\e[38;5;75m\]\w\[\e[0m\]${_ctx}\n'"${_C_accent}"'\$\[\e[0m\] '
+PS1='\[\e[38;5;245m\]['"${_C_accent}"'${_amber_prompt_user}\[\e[38;5;245m\]@'"${_C_host}"'${_amber_prompt_host}\[\e[38;5;245m\]]\[\e[0m\] \[\e[38;5;75m\]${_amber_prompt_path}\[\e[0m\]${_ctx}\n'"${_C_accent}"'\$\[\e[0m\] '

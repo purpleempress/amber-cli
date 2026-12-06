@@ -12,14 +12,31 @@ AMBERCLI_PROG=amber
 _self="$(readlink -f "$0")"
 AMBERCLI_LIB_DIR="$(dirname "$_self")"
 [ -r "$AMBERCLI_LIB_DIR/lib" ] || { printf 'amber: cannot find lib at %s\n' "$AMBERCLI_LIB_DIR/lib" >&2; exit 1; }
-# lib's final line is a `[ -f env ] && . env` guard that returns nonzero when
-# no env file exists; relax `set -e` across the source so that benign return
-# can't abort us. lib aborts on real errors via ambercli_die/exit itself.
 # shellcheck source=lib
-set +e; . "$AMBERCLI_LIB_DIR/lib"; set -e
+. "$AMBERCLI_LIB_DIR/lib"
 
 # Notify-only, fail-silent, self-gating on TTY / $AMBERCLI_NO_UPDATE_CHECK.
 ambercli_check_update
+
+# Release helpers (_ambercli_git, verification, checkout). Sourcing install
+# only defines them; its installer body runs only when executed.
+# shellcheck source=install
+. "$AMBERCLI_LIB_DIR/install"
+
+# Accept a signed tag pointing at HEAD or a signed HEAD commit. A tag elsewhere
+# in the repository cannot authenticate the installed tree.
+_ambercli_verify_head() {
+    local repo="$AMBERCLI_LIB_DIR" head oid verified
+    head="$(_ambercli_git "$repo" rev-parse --verify HEAD)" || return 1
+    while IFS= read -r oid; do
+        if verified="$(AMBERCLI_NO_VERIFY=0 _ambercli_verified_commit "$repo" "$oid" tag 2>/dev/null)" &&
+            [ "$verified" = "$head" ]; then
+            printf '%s\n' "$verified"
+            return
+        fi
+    done < <(_ambercli_git "$repo" for-each-ref --points-at="$head" --format='%(objectname)' 'refs/tags/*')
+    AMBERCLI_NO_VERIFY=0 _ambercli_verified_commit "$repo" "$head" commit
+}
 
 # --- path resolution ----------------------------------------
 # Honour $AMBERCLI_PREFIX (highest precedence), then --system, else per-user.
@@ -47,13 +64,20 @@ _ambercli_has_system() {
     printf '0'
 }
 
-# List executable tool names in $AMBERCLI_LIB_DIR/tools (basenames, sorted).
+# A tool is tools/NAME with a plain name that is a regular executable file,
+# never a symlink.
+_ambercli_is_tool() {
+    local file="$AMBERCLI_LIB_DIR/tools/$1"
+    [[ "$1" =~ ^[a-zA-Z0-9_-]+$ ]] && [ -f "$file" ] && [ ! -L "$file" ] && [ -x "$file" ]
+}
+
+# List tool names in $AMBERCLI_LIB_DIR/tools (basenames, sorted).
 _ambercli_tools() {
-    local t
-    [ -d "$AMBERCLI_LIB_DIR/tools" ] || return 0
-    for t in "$AMBERCLI_LIB_DIR/tools"/*; do
-        [ -f "$t" ] && [ -x "$t" ] && printf '%s\n' "$(basename "$t")"
+    local file
+    for file in "$AMBERCLI_LIB_DIR/tools"/*; do
+        _ambercli_is_tool "${file##*/}" && printf '%s\n' "${file##*/}"
     done
+    return 0
 }
 
 # --- usage -------------------------------------------------------------------
@@ -78,7 +102,7 @@ Commands:
   config get <key>            print a config value
   config set <key> [value]    set a config value
   config glyphs <unicode|ascii>
-  set <key> [value]           set geminikey or model (no-echo prompt)
+  set <key> [value]           set apikey, baseurl, model, or githubtoken
   install-prompt [--shell bash|fish|both]
   uninstall-prompt [--shell bash|fish|both]
   install-motd                install a system motd (sudo)
@@ -134,18 +158,30 @@ verb_link() {
 
     mkdir -p "$BIN_DIR"
 
-    local linked=0 t name
-    ln -sfn "$AMBERCLI_LIB_DIR/amber" "$BIN_DIR/amber"
+    local linked=0 t name names
+    names="$(_ambercli_tools)"
+    ln -sfnT "$AMBERCLI_LIB_DIR/amber" "$BIN_DIR/amber"
     printf 'linked %s -> %s\n' "$BIN_DIR/amber" "$AMBERCLI_LIB_DIR/amber"
     linked=$((linked + 1))
 
     while IFS= read -r name; do
         [ -n "$name" ] || continue
         t="$AMBERCLI_LIB_DIR/tools/$name"
-        ln -sfn "$t" "$BIN_DIR/$name"
+        ln -sfnT "$t" "$BIN_DIR/$name"
         printf 'linked %s -> %s\n' "$BIN_DIR/$name" "$t"
         linked=$((linked + 1))
-    done < <(_ambercli_tools)
+    done <<<"$names"
+
+    # Remove stale PATH links that this checkout previously owned.
+    for t in "$BIN_DIR"/*; do
+        [ -L "$t" ] || continue
+        name="${t##*/}"
+        if [[ $'\n'"$names"$'\n' != *$'\n'"$name"$'\n'* ]] &&
+            [ "$(readlink -- "$t")" = "$AMBERCLI_LIB_DIR/tools/$name" ]; then
+            rm -- "$t"
+            printf 'removed obsolete link %s\n' "$t"
+        fi
+    done
 
     printf 'linked %d item(s) into %s\n' "$linked" "$BIN_DIR"
 }
@@ -188,88 +224,63 @@ verb_uninstall() {
     if [ -d "$LIB_DIR" ]; then
         printf '\nThe library lives at:\n  %s\n' "$LIB_DIR" >&2
         printf 'Your config (%s) will be PRESERVED.\n' "$AMBERCLI_CONFIG_DIR" >&2
-        local reply
-        printf 'Remove the library directory too? [y/N] ' >&2
-        read -r reply </dev/tty 2>/dev/null || reply=""
-        case "$reply" in
-            y | Y | yes | YES | Yes)
-                rm -rf "$LIB_DIR"
-                printf 'removed %s\n' "$LIB_DIR" >&2
-                ;;
-            *)
-                printf 'kept %s\n' "$LIB_DIR" >&2
-                ;;
-        esac
+        if ambercli_confirm 'Remove the library directory too?'; then
+            rm -rf "$LIB_DIR"
+            printf 'removed %s\n' "$LIB_DIR" >&2
+        else
+            printf 'kept %s\n' "$LIB_DIR" >&2
+        fi
     fi
     printf 'amber: uninstall complete. Config preserved at %s\n' "$AMBERCLI_CONFIG_DIR" >&2
 }
 
 # --- verb: update ------------------------------------------------------------
 verb_update() {
-    local channel="current" no_verify=0
+    local channel="current" no_verify=0 system=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --stable) channel="stable" ;;
             --edge)   channel="edge" ;;
             --no-verify) no_verify=1 ;;
-            --system) : ;;  # handled by path resolution
+            --system) system=1 ;;
             *) ambercli_die "update: unknown option: $1" ;;
         esac
         shift
     done
 
-    local git_dir="$AMBERCLI_LIB_DIR/.git"
-    [ -d "$git_dir" ] || ambercli_die "update: $AMBERCLI_LIB_DIR is not a git checkout -- reinstall via install"
-    ambercli_need git
-
-    local before after
+    local repo="$AMBERCLI_LIB_DIR" before after ref='' upstream='' oid kind=commit branch='' commit
+    [ -d "$repo/.git" ] || ambercli_die "update: $repo is not a git checkout -- reinstall via install"
+    [ -w "$repo" ] || ambercli_die "update: no write access to $repo (a system install) -- run: sudo amber update"
+    _ambercli_release_lock "$repo" || ambercli_die 'update: could not lock checkout'
     before="$(ambercli_version)"
+    _ambercli_git "$repo" fetch --tags --quiet origin || ambercli_die 'update: git fetch failed'
 
-    # 1) Fetch only -- no merge/checkout yet, so unverified code never lands.
-    git -C "$AMBERCLI_LIB_DIR" fetch --tags --quiet origin || ambercli_die "update: git fetch failed"
-
-    # 2) Resolve the target ref WITHOUT touching the working tree.
-    local target tag=""
     case "$channel" in
-        edge)    target="origin/main" ;;
-        stable)
-            tag="$(git -C "$AMBERCLI_LIB_DIR" tag -l 'v[0-9]*' | sort -V | tail -n1)"
-            [ -n "$tag" ] || ambercli_die "update: no version tags found"
-            target="$tag"
+        edge)
+            ref=refs/remotes/origin/main
+            upstream="$ref"
+            branch=main
             ;;
         current)
-            target="$(git -C "$AMBERCLI_LIB_DIR" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
-            if [ -z "$target" ]; then
-                # No tracking branch -- this is a release install (detached HEAD
-                # at a signed tag). Default to the latest release tag (stable).
-                tag="$(git -C "$AMBERCLI_LIB_DIR" tag -l 'v[0-9]*' | sort -V | tail -n1)"
-                [ -n "$tag" ] || ambercli_die "update: no upstream and no release tags found (try --edge)"
-                channel="stable"
-                target="$tag"
+            if branch="$(_ambercli_git "$repo" symbolic-ref -q --short HEAD)"; then
+                ref="$(_ambercli_git "$repo" rev-parse --symbolic-full-name '@{u}' 2>/dev/null)" \
+                    || ambercli_die 'update: the current branch has no upstream (try --edge or --stable)'
+            else
+                channel=stable
             fi
             ;;
     esac
-
-    # 3) VERIFY the target before applying. On failure ambercli_verify_ref aborts --
-    #    we stay on the current (already-trusted) ref, nothing is relinked.
+    if [ "$channel" = stable ]; then
+        kind=tag
+        oid="$(_ambercli_latest_tag_oid "$repo")"
+        [ -n "$oid" ] || ambercli_die 'update: no version tags found (try --edge)'
+    else
+        oid="$(_ambercli_git "$repo" show-ref --verify --hash "$ref")" \
+            || ambercli_die 'update: upstream ref not found'
+    fi
     if [ "$no_verify" = 1 ]; then export AMBERCLI_NO_VERIFY=1; fi
-    ambercli_verify_ref "$target"
-
-    # 4) Only now (verified) move the working tree onto the target.
-    case "$channel" in
-        edge)
-            git -C "$AMBERCLI_LIB_DIR" checkout --quiet main || ambercli_die "update: cannot checkout main"
-            git -C "$AMBERCLI_LIB_DIR" merge --ff-only --quiet origin/main \
-                || ambercli_die "update: refusing non-fast-forward merge on main. Resolve manually."
-            ;;
-        stable)
-            git -C "$AMBERCLI_LIB_DIR" checkout --quiet "$tag" || ambercli_die "update: cannot checkout $tag"
-            ;;
-        current)
-            git -C "$AMBERCLI_LIB_DIR" merge --ff-only --quiet "$target" \
-                || ambercli_die "update: refusing non-fast-forward merge (diverged branch). Resolve manually."
-            ;;
-    esac
+    # Only --edge (re)binds the upstream; the current branch keeps its own.
+    commit="$(_ambercli_checkout_release "$repo" "$oid" "$kind" "$branch" "$upstream")" || exit 1
 
     after="$(ambercli_version)"
     if [ "$before" = "$after" ]; then
@@ -278,18 +289,15 @@ verb_update() {
         printf 'amber: updated %s -> %s\n' "$before" "$after" >&2
     fi
 
-    # Auto-link any NEW tools (and refresh existing links).
-    verb_link
-
-    # Refresh installed motd copy if one was recorded.
-    local motd_marker="$AMBERCLI_CONFIG_DIR/motd.installed"
-    if [ -f "$motd_marker" ]; then
-        local dest
-        dest="$(head -n1 "$motd_marker" 2>/dev/null || true)"
-        if [ -n "$dest" ]; then
-            _ambercli_refresh_installed_motd "$dest" || \
-                printf 'amber: note -- could not refresh installed motd at %s\n' "$dest" >&2
-        fi
+    # Relink into the system BIN_DIR when running from the system LIB_DIR.
+    _ambercli_resolve_paths 1
+    if [ "$system" = 1 ] || [ "$repo" = "$LIB_DIR" ]; then
+        verb_link --system
+    else
+        verb_link
+    fi
+    if [ "${AMBERCLI_NO_VERIFY:-0}" != 1 ] && ! _ambercli_refresh_installed_motd "$commit"; then
+        printf 'amber: could not refresh the installed MOTD\n' >&2
     fi
     printf 'amber: prompts (if installed) update automatically -- they source the repo file.\n' >&2
 }
@@ -314,7 +322,7 @@ verb_doctor() {
 
     # Dependencies (gpg + git are required for verified install/update).
     local c status_line=""
-    for c in curl jq gpg git sd glow kitty fish; do
+    for c in curl jq gpg git flock kitty fish; do
         if command -v "$c" >/dev/null 2>&1; then
             status_line="$status_line $c=yes"
         else
@@ -329,29 +337,24 @@ verb_doctor() {
     else
         printf 'gpg:            MISSING -- required to verify releases (install gnupg)\n'
     fi
-    if [ "$AMBERCLI_SIGNING_FPR" = "REPLACE_WITH_FULL_40_HEX_FINGERPRINT" ]; then
-        printf 'signing pin:    NOT SET (placeholder) -- verification will refuse until pinned\n'
-    else
-        printf 'signing pin:    set (%s)\n' "$AMBERCLI_SIGNING_FPR"
-    fi
-    # Does the currently-installed ref verify? (non-fatal: run in a subshell so
-    # ambercli_verify_ref's hard-fail can't abort doctor.)
-    local cur_ref verify_state
-    cur_ref="$(git -C "$AMBERCLI_LIB_DIR" describe --tags --exact-match 2>/dev/null || echo HEAD)"
+    printf 'signing pin:    %s\n' "$AMBERCLI_SIGNING_FPR"
     if [ ! -d "$AMBERCLI_LIB_DIR/.git" ]; then
-        verify_state="n/a (not a git checkout)"
-    elif ( AMBERCLI_NO_VERIFY=0 ambercli_verify_ref "$cur_ref" ) >/dev/null 2>&1; then
-        verify_state="ok ($cur_ref verifies against pinned key)"
+        printf 'verified ref:   n/a (not a git checkout)\n'
+    elif _ambercli_verify_head >/dev/null 2>&1; then
+        printf 'verified ref:   ok (HEAD verifies against pinned key)\n'
     else
-        verify_state="FAIL ($cur_ref does not verify -- pin unset, gpg missing, or bad sig)"
+        printf 'verified ref:   FAIL (HEAD does not verify against pinned key)\n'
     fi
-    printf 'verified ref:   %s\n' "$verify_state"
 
-    # Gemini key (never print the value).
-    if [ -n "$(ambercli_config_get geminikey 2>/dev/null)" ]; then
-        printf 'gemini key:     set\n'
+    # Show effective key state, never its value.
+    local llm_base
+    llm_base="$(ambercli_llm_base_url)"
+    if [ -n "$(ambercli_llm_api_key "$llm_base")" ]; then
+        printf 'LLM API key:    set\n'
+    elif [ "$llm_base" = "$AMBERCLI_OPENROUTER_BASE_URL" ]; then
+        printf 'LLM API key:    not set (run: amber set apikey)\n'
     else
-        printf 'gemini key:     not set (run: amber set geminikey)\n'
+        printf 'LLM API key:    not set (endpoint must allow unauthenticated requests)\n'
     fi
 
     # Config dir + env perms.
@@ -387,8 +390,9 @@ verb_doctor() {
     fi
 
     # motd installed?
-    if [ -f "$AMBERCLI_CONFIG_DIR/motd.installed" ]; then
-        printf 'motd:           installed (%s)\n' "$(head -n1 "$AMBERCLI_CONFIG_DIR/motd.installed" 2>/dev/null)"
+    local motd_mode
+    if motd_mode="$(_ambercli_motd_mode)"; then
+        printf 'motd:           installed (%s)\n' "$motd_mode"
     else
         printf 'motd:           not installed\n'
     fi
@@ -424,15 +428,18 @@ verb_config() {
 # --- verb: set ---------------------------------------------------------------
 verb_set() {
     local key="${1:-}"
-    [ -n "$key" ] || ambercli_die "set: missing key (geminikey, githubtoken, or model)"
+    [ -n "$key" ] || ambercli_die "set: missing key (apikey, baseurl, githubtoken, or model)"
     case "$key" in
-        geminikey | githubtoken | model) : ;;
-        *) ambercli_die "set: unknown key '$key' (known: geminikey, githubtoken, model)" ;;
+        apikey | baseurl | githubtoken | model) : ;;
+        *) ambercli_die "set: unknown key '$key' (known: apikey, baseurl, githubtoken, model)" ;;
     esac
     shift
     if [ "$#" -ge 1 ]; then
-        printf '%s: warning: passing the value inline leaks it into shell history; prefer the no-echo prompt.\n' \
-            "$AMBERCLI_PROG" >&2
+        case "$key" in
+            apikey | githubtoken)
+                printf '%s: warning: passing a key inline leaks it into shell history; prefer the no-echo prompt.\n' \
+                    "$AMBERCLI_PROG" >&2 ;;
+        esac
         ambercli_config_set "$key" "$1"
     else
         ambercli_config_set "$key"
@@ -586,111 +593,212 @@ verb_uninstall_prompt() {
 # update-motd.d systems we install the script itself so it runs fresh at every
 # login; on static /etc/motd systems we snapshot its output once.
 
-# Snapshot the dynamic banner's current output to stdout (for static /etc/motd).
-_ambercli_motd_snapshot() {
-    local src="$AMBERCLI_LIB_DIR/motd"
-    [ -f "$src" ] || ambercli_die "motd: source $src not found"
-    bash "$src"
-}
-
-# Install/refresh the dynamic banner script into update-motd.d. $1=dest.
-_ambercli_install_updatemotd() {
-    local dest="$1" src="$AMBERCLI_LIB_DIR/motd"
-    [ -f "$src" ] || ambercli_die "motd: source $src not found"
-    sudo cp "$src" "$dest"
-    sudo chmod 0755 "$dest"
-}
-
-# Refresh an already-installed motd in place (used by update). $1=dest path.
-# update-motd.d: re-copy the dynamic script. Static: re-snapshot to /etc/motd.
-_ambercli_refresh_installed_motd() {
-    local dest="$1"
-    case "$dest" in
-        */update-motd.d/*) _ambercli_install_updatemotd "$dest" ;;
-        *)                 _ambercli_motd_snapshot | sudo tee "$dest" >/dev/null ;;
+# The user marker is only a mode hint. Recognize exact legacy destinations
+# without reading or trusting the legacy backup line.
+_ambercli_motd_mode() {
+    local marker="$AMBERCLI_CONFIG_DIR/motd.installed" mode
+    [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
+    IFS= read -r mode <"$marker" || return 1
+    case "$mode" in
+        dynamic | /etc/update-motd.d/00-amber) printf 'dynamic\n' ;;
+        static | /etc/motd) printf 'static\n' ;;
+        *) return 1 ;;
     esac
+}
+
+# Fixed operations and destinations. Root reads the payload through an open
+# descriptor, and all path and ownership checks run in the privileged process.
+_ambercli_motd_privileged() {
+    local program
+    program="$(cat <<'MOTD_ROOT'
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+
+fail() { printf 'amber: motd: %s\n' "$*" >&2; exit 1; }
+
+trusted_permissions() {
+    [ "$(stat -c %u -- "$1")" = 0 ] || return 1
+    permissions="$(stat -c %a -- "$1")" || return 1
+    [ "$((0$permissions & 022))" -eq 0 ]
+}
+
+trusted_dir() {
+    [ -d "$1" ] && [ ! -L "$1" ] && trusted_permissions "$1"
+}
+
+trusted_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] && trusted_permissions "$1"
+}
+
+trusted_dir /etc || fail 'unsafe /etc directory'
+# Serialize MOTD operations, including the first backup and legacy migration.
+exec 9</etc
+flock -x 9
+
+operation=$1
+state=/etc/.amber-motd
+case "$2" in
+    dynamic)
+        parent=/etc/update-motd.d
+        dest=$parent/00-amber
+        mode=0755
+        ;;
+    static)
+        parent=/etc
+        dest=/etc/motd
+        mode=0644
+        ;;
+    *) fail 'unknown mode' ;;
+esac
+trusted_dir "$parent" || fail "unsafe directory: $parent"
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+    trusted_file "$dest" || fail "unsafe destination: $dest"
+fi
+
+tmp=''
+trap 'if [ -n "$tmp" ]; then rm -f -- "$tmp"; fi' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [ "$2" = static ]; then
+    # Locate a legacy backup independently of user config. Multiple legacy
+    # backups require administrator selection to preserve the correct original.
+    legacy_backup() {
+        legacy=''
+        for candidate in /etc/motd.amber-backup.*; do
+            [ -e "$candidate" ] || [ -L "$candidate" ] || continue
+            suffix=${candidate##*.}
+            case "$suffix" in '' | *[!0-9]*) continue ;; esac
+            [ "${#suffix}" = 14 ] || continue
+            trusted_file "$candidate" || fail "unsafe legacy backup: $candidate"
+            [ -z "$legacy" ] || fail 'multiple legacy backups exist under /etc'
+            legacy=$candidate
+        done
+    }
+
+    if [ -e "$state" ] || [ -L "$state" ]; then
+        trusted_dir "$state" || fail "unsafe state directory: $state"
+    fi
+    backup=$state/original
+    absent=$state/no-original
+    if [ -e "$backup" ] || [ -L "$backup" ]; then
+        trusted_file "$backup" || fail 'unsafe original backup'
+        [ ! -e "$absent" ] && [ ! -L "$absent" ] || fail 'conflicting backup state'
+    elif [ -e "$absent" ] || [ -L "$absent" ]; then
+        trusted_file "$absent" || fail 'unsafe backup state'
+    else
+        case "$operation" in
+            install)
+                legacy_backup
+                mkdir -p -m 0700 -- "$state"
+                if [ -n "$legacy" ] || [ -e "$dest" ]; then
+                    tmp="$(mktemp "$state/.original.XXXXXXXX")"
+                    cp -p -- "${legacy:-$dest}" "$tmp"
+                    mv -fT -- "$tmp" "$backup"
+                    tmp=''
+                else
+                    : >"$absent"
+                fi
+                ;;
+            refresh) fail 'run amber install-motd once to migrate the legacy backup' ;;
+            uninstall)
+                legacy_backup
+                [ -n "$legacy" ] || exit 0
+                backup=$legacy
+                ;;
+            *) fail 'unknown operation' ;;
+        esac
+    fi
+fi
+
+case "$operation" in
+    install | refresh)
+        if [ "$operation" = refresh ] && [ ! -e "$dest" ]; then
+            fail "no installed MOTD at $dest"
+        fi
+        tmp="$(mktemp "$parent/.amber-motd.XXXXXXXX")"
+        cat >"$tmp"
+        [ -s "$tmp" ] || fail 'empty MOTD payload'
+        chmod "$mode" "$tmp"
+        mv -fT -- "$tmp" "$dest"
+        ;;
+    uninstall)
+        if [ "$2" = dynamic ] || [ -f "$absent" ]; then
+            rm -f -- "$dest"
+        else
+            tmp="$(mktemp "$parent/.amber-motd.XXXXXXXX")"
+            cp -p -- "$backup" "$tmp"
+            mv -fT -- "$tmp" "$dest"
+        fi
+        if [ "$2" = static ] && [ -d "$state" ]; then
+            rm -f -- "$state/original" "$absent"
+            rmdir -- "$state"
+        fi
+        ;;
+    *) fail 'unknown operation' ;;
+esac
+MOTD_ROOT
+)"
+    sudo -- /bin/sh -c "$program" amber-motd "$1" "$2"
+}
+
+_ambercli_write_motd() {
+    local operation="$1" mode="$2" commit="$3" repo="$AMBERCLI_LIB_DIR"
+    local entry oid payload actual snapshot
+    # Reuse the update's authenticated commit or the independently verified
+    # HEAD. Worktree files, including symlinks, never supply privileged input.
+    entry="$(_ambercli_git "$repo" ls-tree --format='%(objectmode) %(objectname)' "$commit" -- motd)" || return 1
+    [[ "$entry" == '100755 '* ]] ||
+        ambercli_die 'motd: the verified release has no executable MOTD blob'
+    oid="${entry#* }"
+    # Buffer in memory, preserving bytes without reopening a mutable file.
+    payload="$(_ambercli_git "$repo" cat-file blob "$oid" | base64 -w0)" || return 1
+    actual="$(printf '%s' "$payload" | base64 -d | _ambercli_git "$repo" hash-object --stdin)" || return 1
+    [ "$actual" = "$oid" ] || ambercli_die 'motd: blob does not match the verified tree'
+    if [ "$mode" = static ]; then
+        snapshot="$(printf '%s' "$payload" | base64 -d |
+            env -u BASH_ENV bash --noprofile --norc -s | base64 -w0)" || return 1
+        payload="$snapshot"
+    fi
+    printf '%s' "$payload" | base64 -d | _ambercli_motd_privileged "$operation" "$mode"
+}
+
+_ambercli_refresh_installed_motd() {
+    local mode
+    mode="$(_ambercli_motd_mode)" || return 0
+    _ambercli_write_motd refresh "$mode" "$1"
 }
 
 verb_install_motd() {
     ambercli_need sudo
-    local marker="$AMBERCLI_CONFIG_DIR/motd.installed"
-    mkdir -p "$AMBERCLI_CONFIG_DIR"
-
+    local mode=static dest=/etc/motd commit marker
     if [ -d /etc/update-motd.d ]; then
-        local dest="/etc/update-motd.d/00-amber"
-        printf 'amber: this will install the DYNAMIC amber banner script (root, via sudo):\n' >&2
-        printf '  %s\n' "$dest" >&2
-        printf 'pam_motd runs it fresh for ALL users at every login.\n' >&2
-        local reply
-        printf 'Proceed? [y/N] ' >&2
-        read -r reply </dev/tty 2>/dev/null || reply=""
-        case "$reply" in
-            y | Y | yes | YES | Yes) : ;;
-            *) ambercli_die "install-motd: aborted" ;;
-        esac
-        _ambercli_install_updatemotd "$dest"
-        printf '%s\n' "$dest" >"$marker"
-        printf 'amber: installed %s\n' "$dest" >&2
-    elif [ -e /etc/motd ] || [ -d /etc ]; then
-        local dest="/etc/motd"
-        printf 'amber: no /etc/update-motd.d here, so this writes a STATIC snapshot of\n' >&2
-        printf 'the banner to the system motd (root, via sudo):\n' >&2
-        printf '  %s\n' "$dest" >&2
-        printf 'It will not auto-refresh; re-run install-motd (or amber update) to update.\n' >&2
-        printf 'The current file will be backed up first.\n' >&2
-        local reply
-        printf 'Proceed? [y/N] ' >&2
-        read -r reply </dev/tty 2>/dev/null || reply=""
-        case "$reply" in
-            y | Y | yes | YES | Yes) : ;;
-            *) ambercli_die "install-motd: aborted" ;;
-        esac
-        local backup
-        backup="/etc/motd.amber-backup.$(date +%Y%m%d%H%M%S)"
-        if [ -f /etc/motd ]; then
-            sudo cp -p /etc/motd "$backup"
-            printf 'amber: backed up /etc/motd -> %s\n' "$backup" >&2
-        else
-            backup=""
-        fi
-        _ambercli_motd_snapshot | sudo tee "$dest" >/dev/null
-        # Record dest + backup (line 2) for clean uninstall.
-        { printf '%s\n' "$dest"; [ -n "$backup" ] && printf '%s\n' "$backup"; } >"$marker"
-        printf 'amber: wrote %s\n' "$dest" >&2
-    else
-        ambercli_die "install-motd: unsupported system (no /etc/update-motd.d and no /etc/motd)"
+        mode=dynamic
+        dest=/etc/update-motd.d/00-amber
     fi
+    commit="$(_ambercli_verify_head)" || ambercli_die 'install-motd: a verified release is required'
+    ambercli_confirm "amber: install the $mode MOTD at $dest for all users (sudo)?" ||
+        ambercli_die 'install-motd: aborted'
+    mkdir -p -- "$AMBERCLI_CONFIG_DIR"
+    _ambercli_write_motd install "$mode" "$commit" || ambercli_die 'install-motd: failed'
+    marker="$(mktemp "$AMBERCLI_CONFIG_DIR/motd.installed.XXXXXXXX")"
+    printf '%s\n' "$mode" >"$marker"
+    mv -fT -- "$marker" "$AMBERCLI_CONFIG_DIR/motd.installed"
+    printf 'amber: installed %s\n' "$dest" >&2
 }
 
 verb_uninstall_motd() {
+    local mode
+    mode="$(_ambercli_motd_mode)" || {
+        printf 'amber: no recognized installed MOTD mode\n' >&2
+        return 0
+    }
     ambercli_need sudo
-    local marker="$AMBERCLI_CONFIG_DIR/motd.installed"
-    [ -f "$marker" ] || { printf 'amber: motd not installed (no marker)\n' >&2; return 0; }
-
-    local dest backup
-    dest="$(sed -n '1p' "$marker" 2>/dev/null)"
-    backup="$(sed -n '2p' "$marker" 2>/dev/null)"
-
-    case "$dest" in
-        */update-motd.d/00-amber)
-            if [ -e "$dest" ]; then
-                sudo rm -f "$dest"
-                printf 'amber: removed %s\n' "$dest" >&2
-            fi
-            ;;
-        /etc/motd)
-            if [ -n "$backup" ] && [ -f "$backup" ]; then
-                sudo cp -p "$backup" "$dest"
-                printf 'amber: restored %s from %s\n' "$dest" "$backup" >&2
-            else
-                printf 'amber: no backup recorded; leaving %s in place\n' "$dest" >&2
-            fi
-            ;;
-        *)
-            printf 'amber: unrecognized motd marker target: %s\n' "$dest" >&2
-            ;;
-    esac
-    rm -f "$marker"
+    _ambercli_motd_privileged uninstall "$mode" || ambercli_die 'uninstall-motd: failed'
+    rm -f -- "$AMBERCLI_CONFIG_DIR/motd.installed"
     printf 'amber: motd uninstalled\n' >&2
 }
 
@@ -722,9 +830,8 @@ main() {
         uninstall-motd)   verb_uninstall_motd "$@" ;;
         *)
             # Not a verb -- try a tool.
-            local tool="$AMBERCLI_LIB_DIR/tools/$cmd"
-            if [ -f "$tool" ] && [ -x "$tool" ]; then
-                exec "$tool" "$@"
+            if _ambercli_is_tool "$cmd"; then
+                exec "$AMBERCLI_LIB_DIR/tools/$cmd" "$@"
             fi
             printf '%s: unknown command or tool: %s\n\n' "$AMBERCLI_PROG" "$cmd" >&2
             usage >&2

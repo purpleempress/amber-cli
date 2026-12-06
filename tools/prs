@@ -42,21 +42,22 @@ token="${GITHUB_TOKEN:-}"
 [ -n "$token" ] || token="$(gh auth token 2>/dev/null || true)"
 [ -n "$token" ] || ambercli_die "no GitHub token (set GITHUB_TOKEN, run: amber set githubtoken, or: gh auth login)"
 
+export -n GITHUB_TOKEN AMBERCLI_GITHUB_TOKEN
+
 # Run a search query and print one row per PR: "#num<TAB>owner/repo<TAB>flag<TAB>title".
 prs_query() {
     local q="$1" body
-    body="$(curl -fsS -G "$AMBERCLI_GITHUB_API_BASE/search/issues" \
-        -H "Authorization: Bearer $token" \
+    body="$(ambercli_curl_bearer "$token" -fsS -G "$AMBERCLI_GITHUB_API_BASE/search/issues" \
         -H 'Accept: application/vnd.github+json' \
         -H 'X-GitHub-Api-Version: 2022-11-28' \
         --data-urlencode "q=$q" --data 'per_page=30&sort=updated' 2>/dev/null)" \
         || ambercli_die "GitHub API request failed (check your token)"
     local msg
     msg="$(jq -r '.message // empty' <<<"$body")"
-    [ -z "$msg" ] || ambercli_die "GitHub: $msg"
+    [ -z "$msg" ] || ambercli_die "GitHub: $(ambercli_terminal_field "$msg")"
     jq -r '.items[]? | [("#" + (.number|tostring)),
                         (.repository_url | sub(".*/repos/"; "")),
-                        (if .draft then "draft" else "" end),
+                        (if .draft then "draft" else "-" end),
                         .title] | @tsv' <<<"$body"
 }
 
@@ -70,10 +71,10 @@ print_section() {
     while IFS=$'\t' read -r num repo flag rest; do
         [ -n "$num" ] || continue
         local tag=""
-        [ -n "$flag" ] && tag=" ${AMBERCLI_DIM}[$flag]${AMBERCLI_RESET}"
+        [ "$flag" = draft ] && tag=" ${AMBERCLI_DIM}[$flag]${AMBERCLI_RESET}"
         printf '  %s%-5s%s %s%s%s  %s%s\n' \
-            "$AMBERCLI_BOLD" "$num" "$AMBERCLI_RESET" \
-            "$AMBERCLI_DIM" "$repo" "$AMBERCLI_RESET" "$rest" "$tag"
+            "$AMBERCLI_BOLD" "$(ambercli_terminal_field "$num")" "$AMBERCLI_RESET" \
+            "$AMBERCLI_DIM" "$(ambercli_terminal_field "$repo")" "$AMBERCLI_RESET" "$(ambercli_terminal_field "$rest")" "$tag"
     done <<<"$rows"
 }
 

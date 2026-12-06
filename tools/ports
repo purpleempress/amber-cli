@@ -3,7 +3,8 @@
 #
 # A tidy view of every listening socket: protocol, bind address:port, and the
 # process behind it. Sockets bound to all interfaces (0.0.0.0 / ::) are flagged
-# amber as "exposed"; loopback-only sockets stay calm grey.
+# amber as "exposed"; loopback-only sockets stay calm grey. `ports PORT` and
+# `ports SOCKET` narrow it to one port or one Unix socket.
 #
 # SC1091: lib is sourced via a runtime-resolved path; shellcheck can't always
 # locate it across CWDs. The source=../lib hint below covers static analysis.
@@ -16,6 +17,7 @@ AMBERCLI_LIB_DIR="$(dirname "$(dirname "$_self")")"
 # shellcheck source=../lib
 . "$AMBERCLI_LIB_DIR/lib"
 
+mode=all target=''
 case "${1:-}" in
     -h | --help)
         cat <<'EOF'
@@ -23,15 +25,30 @@ ports -- what's listening, by port
 
 Usage:
   ports            list every listening TCP/UDP socket
+  ports <port>     only the TCP/UDP sockets on that port
+  ports <socket>   only that Unix socket (a path, or @name for an abstract one)
 
 Sockets bound to all interfaces (0.0.0.0 / ::) are flagged amber as "exposed";
 loopback-only sockets stay grey. Run with sudo to see process names you don't own.
+With a port or socket, exits 1 when nothing is listening there.
 EOF
         exit 0
         ;;
     --version) ambercli_version; exit 0 ;;
     "") : ;;
-    *) ambercli_die "unknown argument: $1 (try -h)" ;;
+    *)
+        [ "$#" -eq 1 ] || ambercli_die "expected one port or socket path (try -h)"
+        if [[ "$1" =~ ^[0-9]+$ ]]; then
+            (( 10#$1 >= 1 && 10#$1 <= 65535 )) || ambercli_die "not a port number: $1"
+            mode=port target="$((10#$1))"
+        elif [[ "$1" == @* ]] || [ -S "$1" ]; then
+            mode=socket target="$1"
+        elif [ -e "$1" ]; then
+            ambercli_die "not a unix socket: $(ambercli_terminal_field "$1")"
+        else
+            ambercli_die "not a port number or an existing socket: $(ambercli_terminal_field "$1")"
+        fi
+        ;;
 esac
 
 ambercli_need ss
@@ -42,41 +59,76 @@ else
     c_green=''; c_amber=''; c_grey=''
 fi
 
-# proto state recvq sendq local peer process...
-raw="$(ss -H -tulnp 2>/dev/null)" || ambercli_die "ss failed"
-[ -n "$raw" ] || { printf '%sno listening sockets%s\n' "$c_grey" "$AMBERCLI_RESET"; exit 0; }
+# users:(("sshd",pid=1234,fd=3),...) -> sshd/1234, else "-".
+proc_of() {
+    if [[ "$1" =~ \(\(\"([^\"]*)\",pid=([0-9]+) ]]; then
+        printf '%s/%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    else
+        printf -- '-'
+    fi
+}
 
-# Build "port<TAB>proto<TAB>exposure<TAB>addr:port<TAB>process" rows, then sort
-# numerically by port for a stable, readable listing.
-rows="$(
-    while read -r proto _ _ _ local _ procfield; do
-        [ -n "$local" ] || continue
-        port="${local##*:}"
-        addr="${local%:*}"
+# Rows are "port<TAB>proto<TAB>exposure<TAB>address<TAB>process".
+inet_rows() {
+    local raw proto laddr procfield port addr exposure
+    # proto state recvq sendq local peer process...
+    raw="$(ss -H -tulnp 2>/dev/null)" || ambercli_die "ss failed"
+    while read -r proto _ _ _ laddr _ procfield; do
+        [ -n "$laddr" ] || continue
+        port="${laddr##*:}"
+        [ "$mode" != port ] || [ "$port" = "$target" ] || continue
+        addr="${laddr%:*}"
         case "$addr" in
             '*' | '0.0.0.0' | '::' | '[::]')        exposure="exposed" ;;
             127.* | '::1' | '[::1]')                exposure="local" ;;
             *)                                       exposure="iface" ;;
         esac
-        # users:(("sshd",pid=1234,fd=3),...) -> sshd/1234
-        proc="$(printf '%s' "$procfield" | sed -n 's/.*(("\([^"]*\)",pid=\([0-9]*\).*/\1\/\2/p')"
-        [ -n "$proc" ] || proc="-"
-        printf '%s\t%s\t%s\t%s\t%s\n' "$port" "$proto" "$exposure" "$local" "$proc"
+        printf '%s\t%s\t%s\t%s\t%s\n' "$port" "$proto" "$exposure" "$laddr" "$(proc_of "$procfield")"
     done <<<"$raw" | LC_ALL=C sort -t$'\t' -k1,1n -k2,2
-)"
+}
+
+# Unix lines are "proto state recvq sendq PATH inode peer peer-inode [process]".
+# PATH may contain spaces, so match the fixed fields after it. -ef treats a
+# relative or symlinked spelling of the same socket file as a match.
+socket_rows() {
+    local raw proto rest path
+    raw="$(ss -H -xlnp 2>/dev/null)" || ambercli_die "ss failed"
+    while read -r proto _ _ _ rest; do
+        [[ "$rest" =~ ^(.*[^\ ])\ +[0-9]+\ +[^\ ]+\ +[0-9]+(\ +(.*))?$ ]] || continue
+        path="${BASH_REMATCH[1]}"
+        [ "$path" = "$target" ] || { [[ "$target" != @* ]] && [ "$path" -ef "$target" ]; } || continue
+        printf '0\t%s\tsocket\t%s\t%s\n' "$proto" "$path" "$(proc_of "${BASH_REMATCH[3]}")"
+    done <<<"$raw"
+}
+
+case "$mode" in
+    all)    title='listening sockets'; rows="$(inet_rows)" ;;
+    port)   title="listening on port $target"; rows="$(inet_rows)" ;;
+    socket) title="listening on $target"; rows="$(socket_rows)" ;;
+esac
+
+if [ -z "$rows" ]; then
+    if [ "$mode" = all ]; then
+        printf '%sno listening sockets%s\n' "$c_grey" "$AMBERCLI_RESET"
+        exit 0
+    fi
+    printf '%snothing %s%s\n' "$c_grey" "$(ambercli_terminal_field "$title")" "$AMBERCLI_RESET"
+    exit 1
+fi
 
 am_root=0; [ "$(id -u)" -eq 0 ] && am_root=1
 
-printf '%s%slistening sockets%s\n' "$AMBERCLI_BOLD" "$AMBERCLI_ACCENT" "$AMBERCLI_RESET"
+printf '%s%s%s%s\n' "$AMBERCLI_BOLD" "$AMBERCLI_ACCENT" "$(ambercli_terminal_field "$title")" "$AMBERCLI_RESET"
 while IFS=$'\t' read -r port proto exposure local proc; do
     [ -n "$port" ] || continue
     case "$exposure" in
-        exposed) col="$c_amber"; dot='●' ;;   # bound to all interfaces
-        iface)   col="$c_green"; dot='●' ;;   # bound to a specific address
-        *)       col="$c_grey";  dot='○' ;;   # loopback only
+        exposed)        col="$c_amber"; dot='●' ;;   # bound to all interfaces
+        iface | socket) col="$c_green"; dot='●' ;;   # a specific address, or a Unix socket
+        *)              col="$c_grey";  dot='○' ;;   # loopback only
     esac
-    printf '  %s%s%s %-4s %s%-24s%s %s\n' \
-        "$col" "$dot" "$AMBERCLI_RESET" "$proto" "$col" "$local" "$AMBERCLI_RESET" "$proc"
+    printf '  %s%s%s %-5s %s%-24s%s %s\n' \
+        "$col" "$dot" "$AMBERCLI_RESET" "$proto" "$col" "$(ambercli_terminal_field "$local")" "$AMBERCLI_RESET" \
+        "$(ambercli_terminal_field "$proc")"
 done <<<"$rows"
 
 [ "$am_root" -eq 1 ] || printf '%s(run with sudo to see process names you don'\''t own)%s\n' "$c_grey" "$AMBERCLI_RESET"
