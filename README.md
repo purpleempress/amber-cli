@@ -424,7 +424,8 @@ same rules, so bash and fish stay identical.
 The prompt shows `[user@host] /path<segments>` then a newline and the `$`/`#`
 indicator. The host's name is hashed to a stable, per-host colour, and
 space-prefixed segments are appended for: nonzero exit code, docker compose
-status (only when a compose file is in the cwd), git branch + dirty marker
+status (only when a compose file is in the cwd; one-shot containers that exited
+cleanly with code 0 are ignored), git branch + dirty marker
 (untracked files do **not** count as dirty), python venv, ssh, and root.
 
 Install the prompt into one or both shells:

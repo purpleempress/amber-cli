@@ -446,6 +446,15 @@ ambercli_version() {
 }
 
 # --- update check ------------------------------------------------------------
+# _ambercli_is_update CURRENT LATEST -> 0 when LATEST should be offered.
+# The cached LATEST can be older than CURRENT (updated since the last check),
+# so release versions must be strictly newer. Commit IDs have no order.
+_ambercli_is_update() {
+    [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ] || return 1
+    [[ "$1" == v[0-9]* && "$2" == v[0-9]* ]] || return 0
+    [ "$(printf '%s\n' "$1" "$2" | sort -V | tail -n1)" = "$2" ]
+}
+
 # Notify-only by default, rate-limited once / 24h. Fully fail-silent; never
 # blocks the foreground command and never exits nonzero.
 ambercli_check_update() {
@@ -460,7 +469,7 @@ ambercli_check_update() {
         local latest current
         latest="$(head -n1 "$marker" 2>/dev/null)"
         current="$(ambercli_version 2>/dev/null)"
-        if [ -n "$latest" ] && [ -n "$current" ] && [ "$latest" != "$current" ]; then
+        if _ambercli_is_update "$current" "$latest"; then
             if [ "${AMBERCLI_AUTO_UPDATE:-0}" = 1 ]; then
                 printf '%samber: update available (%s -> %s); will auto-update%s\n' \
                     "$AMBERCLI_DIM" "$(ambercli_terminal_field "$current")" "$(ambercli_terminal_field "$latest")" "$AMBERCLI_RESET" >&2

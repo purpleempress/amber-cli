@@ -100,13 +100,20 @@ _C_host=$'\001\e[38;5;'"${_host_color}m"$'\002'
 # ---------------------------------------------------------------------------
 
 # docker compose: shows " up/total", green / amber / red.
-# single daemon call -- parse state strings locally.
+# single daemon call -- parse state strings locally. one-shot containers that
+# exited cleanly (exit 0) are ignored; crashed ones still count as down.
 _docker_context() {
     [[ -f docker-compose.yml || -f compose.yaml || -f docker-compose.yaml ]] || return
-    local out total up col
-    out=$(docker compose ps -a --format '{{.State}}' 2>/dev/null) || return
-    total=$(grep -c .          <<<"$out")
-    up=$(grep -c '^running$'   <<<"$out")
+    local out total=0 up=0 col st code
+    out=$(docker compose ps -a --format '{{.State}} {{.ExitCode}}' 2>/dev/null) || return
+    while read -r st code; do
+        [[ -n "$st" ]] || continue
+        case "$st" in
+            exited|dead) [[ "$code" == 0 ]] && continue ;;
+        esac
+        total=$(( total + 1 ))
+        [[ "$st" == running ]] && up=$(( up + 1 ))
+    done <<<"$out"
     [[ "$total" -gt 0 ]] || return
     col=$_C_green                              # all up
     [[ "$up" -lt "$total" ]] && col=$_C_amber  # some down

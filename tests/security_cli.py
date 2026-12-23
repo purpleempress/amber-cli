@@ -359,6 +359,28 @@ esac
         self.assertIn(b"not a unix socket", self.cli(ports, str(self.temp / "link"), expected=1).stderr)
         self.assertIn(b"not a port number", self.cli(ports, "70000", expected=1).stderr)
 
+    def test_update_notice_only_offers_newer_releases(self):
+        cache = self.home / ".cache/amber"
+        cache.mkdir(parents=True)
+        (cache / "last_check").touch()  # recent, so no network refresh
+        master, slave = pty.openpty()  # the check only runs with a terminal stdout
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        for current, latest, offered in (
+            ("v2.0.0", "v1.0.2", False), ("v2.0.0", "v2.0.0", False),
+            ("v2.0.0-1-gabc1234", "v2.0.0", False), ("v2.0.0", "v2.0.1", True),
+            ("v2.9.0", "v2.10.0", True),
+        ):
+            with self.subTest(current=current, latest=latest):
+                (cache / "latest").write_text(latest + "\n")
+                result = subprocess.run(
+                    ["bash", "-euc", '. "$1"; ambercli_version() { echo "$FAKE_VERSION"; }; ambercli_check_update',
+                     "test", str(ROOT / "lib")],
+                    env=self.env | {"AMBERCLI_NO_UPDATE_CHECK": "0", "FAKE_VERSION": current},
+                    stdout=slave, stderr=subprocess.PIPE, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(b"update available" in result.stderr, offered, result.stderr)
+
     def test_another_users_checkout_still_lists_and_runs_tools(self):
         # A system install is owned by root; Git rejects such repositories
         # unless the caller trusts the path.

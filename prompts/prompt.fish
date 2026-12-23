@@ -92,19 +92,27 @@ end
 # ---------------------------------------------------------------------------
 
 # docker compose: " <hex> up/total", green all-up / amber some-down / red all-down.
-# single daemon call; parse state strings locally.
+# single daemon call; parse state strings locally. one-shot containers that
+# exited cleanly (exit 0) are ignored; crashed ones still count as down.
 function __ambercli_docker_segment
     if not test -f docker-compose.yml -o -f compose.yaml -o -f docker-compose.yaml
         return
     end
-    set -l out (docker compose ps -a --format '{{.State}}' 2>/dev/null)
+    set -l out (docker compose ps -a --format '{{.State}} {{.ExitCode}}' 2>/dev/null)
     or return
-    set -l total (count $out)
-    test $total -gt 0; or return
+    set -l total 0
     set -l up 0
-    for s in $out
-        test "$s" = running; and set up (math $up + 1)
+    for line in $out
+        set -l parts (string split -m 1 ' ' -- $line)
+        set -l st $parts[1]
+        set -l code $parts[2]
+        if test "$st" = exited -o "$st" = dead
+            test "$code" = 0; and continue
+        end
+        set total (math $total + 1)
+        test "$st" = running; and set up (math $up + 1)
     end
+    test $total -gt 0; or return
     set -l col 113 # all up
     test $up -lt $total; and set col 214 # some down
     test $up -eq 0; and set col 196 # all down
